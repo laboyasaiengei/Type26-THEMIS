@@ -132,7 +132,7 @@ html[data-theme="dark"], html[data-theme="dark"] body { background: #12181A; }
 <script>
 /* SENTINEL Central Diagnostic v0.2 — production automatic reporting; no user-entered data */
 (function(){
-const CAESAR_APP_VERSION='2.2';
+const CAESAR_APP_VERSION='2.1.2';
 const APP='caesar-prod', VER=CAESAR_APP_VERSION, CFG={apiKey:"AIzaSyCZOI7sTRGn2xw6VWPkXblb8KW4TM_BcwU",authDomain:"dev-caesar.firebaseapp.com",projectId:"dev-caesar",storageBucket:"dev-caesar.firebasestorage.app",messagingSenderId:"339298618142",appId:"1:339298618142:web:69e5af56d4fb66840f170f"}, SITE="6LffvagtAAAAAMYORF3VlYDdUBemsfqunrxkArCo";
 const QK="sentinelDiagQueue.v0.2."+APP,RK="sentinelDiagRate.v0.2."+APP,origFetch=window.fetch.bind(window),recent=new Map();let app,auth,check,busy=false;
 const clean=(v,n)=>String(v==null?"":v).replace(/[\r\n\t]+/g," ").slice(0,n);
@@ -6596,10 +6596,9 @@ function RestoreBackupPreviewPage({ backupId, onBack, onRestore }) {
 /*  管理者メニュー（Excel出力・復元・使用記録の消去をまとめる）                */
 /* ------------------------------------------------------------------ */
 
-function AdminMenuPage({ onBack, onExport, onOpenWasteExport, onOpenRestore, onOpenDelete, onOpenDeleteLocation }) {
+function AdminMenuPage({ onBack, onExport, onOpenRestore, onOpenDelete, onOpenDeleteLocation }) {
   const items = [
     { icon: Download, label: "薬品一覧をExcelで書き出す", onClick: onExport },
-    { icon: Download, label: "廃液タンクの処分申請データをExcelで書き出す", onClick: onOpenWasteExport },
     { icon: RotateCcw, label: "バックアップから復元する", onClick: onOpenRestore },
     { icon: Trash2, label: "使用記録を消去する", onClick: onOpenDelete },
     { icon: Trash2, label: "保管場所を管理する（一括追加・編集・削除）", onClick: onOpenDeleteLocation },
@@ -6619,133 +6618,6 @@ function AdminMenuPage({ onBack, onExport, onOpenWasteExport, onOpenRestore, onO
             <Chevron />
           </button>
         ))}
-      </div>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/*  廃液タンクの処分申請データ（Excel出力）                                  */
-/*  ・タンクごとに1ファイル。ファイル名とシート内に廃液分類を明記              */
-/*  ・出力した時点の「中身・濃度・体積(L)」を書き出す                         */
-/* ------------------------------------------------------------------ */
-
-function exportWasteTankExcel(waste) {
-  const now = new Date();
-  const p2 = (n) => String(n).padStart(2, "0");
-  const ymd = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}`;
-  const nowText = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())} ${p2(now.getHours())}:${p2(now.getMinutes())}`;
-  const toL = (ml) => Math.round((ml / 1000) * 10000) / 10000; // mL→L（小さい量も潰れないよう小数4桁）
-  const sig = (x) => (x === 0 ? 0 : Number(Number(x).toPrecision(4))); // 有効数字4桁
-
-  const entries = waste.entries || [];
-  const groups = groupBySubstance(entries);
-  const tankMl = groups.reduce((s, g) => s + g.summary.totalVolumeMl, 0);
-
-  const rows = groups
-    .map((g) => {
-      const volMl = g.summary.totalVolumeMl;
-      const massG = g.entries.reduce((s, e) => s + e.concentrationGL * (e.volumeMl / 1000), 0);
-      return {
-        name: g.substanceName,
-        volMl,
-        massG,
-        inTankGL: tankMl > 0 ? massG / (tankMl / 1000) : 0,
-        pouredGL: volMl > 0 ? massG / (volMl / 1000) : 0,
-      };
-    })
-    .sort((a, b) => b.volMl - a.volMl);
-  const totalMassG = rows.reduce((s, r) => s + r.massG, 0);
-
-  const wasteLabel = `${waste.code} ${waste.name}`;
-  const aoa = [
-    [`廃液処分申請用データ【${wasteLabel}】`],
-    [],
-    ["廃液分類", wasteLabel],
-    ["出力日時", nowText],
-    ["タンク使用開始日", waste.tankStartDate || "未設定"],
-    ["タンク内の合計体積(L)", toL(tankMl)],
-    [],
-    ["物質名", "タンク内濃度(g/L)", "投入液の濃度(g/L)", "体積(L)", "含有量(g)"],
-  ];
-  if (rows.length === 0) {
-    aoa.push(["このタンクには投入記録がありません"]);
-  } else {
-    rows.forEach((r) => aoa.push([r.name, sig(r.inTankGL), sig(r.pouredGL), toL(r.volMl), sig(r.massG)]));
-    aoa.push(["合計", "", "", toL(tankMl), sig(totalMassG)]);
-  }
-  aoa.push([]);
-  aoa.push(["※ タンク内濃度 ＝ 含有量(g) ÷ タンク内の合計体積(L)"]);
-  aoa.push(["※ 投入液の濃度 ＝ 含有量(g) ÷ その物質として投入した体積(L)（アプリの「合成濃度」と同じ）"]);
-
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws["!cols"] = [{ wch: 30 }, { wch: 18 }, { wch: 18 }, { wch: 12 }, { wch: 12 }];
-  ws["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 4 } }];
-
-  const detailAoa = [
-    [`投入記録【${wasteLabel}】`],
-    [],
-    ["日付", "氏名", "物質名", "濃度(g/L)", "体積(L)"],
-    ...entries
-      .slice()
-      .sort((a, b) => (a.date || "").localeCompare(b.date || ""))
-      .map((e) => [e.date || "", e.personName || "", e.substanceName || "", e.concentrationGL, toL(e.volumeMl)]),
-  ];
-  const detailWs = XLSX.utils.aoa_to_sheet(detailAoa);
-  detailWs["!cols"] = [{ wch: 12 }, { wch: 12 }, { wch: 30 }, { wch: 12 }, { wch: 12 }];
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "処分申請");
-  XLSX.utils.book_append_sheet(wb, detailWs, "投入記録");
-  const safeCode = String(waste.code || "").replace(/[\\/:*?"<>|]/g, "_");
-  XLSX.writeFile(wb, `廃液処分申請_${safeCode}_${ymd}.xlsx`);
-}
-
-function WasteExportPage({ wasteCategories, loaded, onBack }) {
-  const tanks = useMemo(
-    () => [...wasteCategories].sort((a, b) => (a.disposed ? 1 : 0) - (b.disposed ? 1 : 0) || compareWasteCode(a, b)),
-    [wasteCategories]
-  );
-  const handleExport = (w) => {
-    try {
-      exportWasteTankExcel(w);
-    } catch (e) {
-      toastFail("廃液タンクのエクスポート", e);
-    }
-  };
-  return (
-    <div>
-      <TopBar title="処分申請データの書き出し" onBack={onBack} />
-      <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontSize: 12.5, color: C.inkSoft, lineHeight: 1.6 }}>
-          タンクを選ぶと、押した時点の「中身・濃度・体積(L)」をExcelで書き出します。ファイル名とシート内に廃液分類が入ります。
-        </div>
-        {!loaded && (
-          <div style={{ fontSize: 13, color: C.inkSoft, padding: "10px 0" }}>投入記録を読み込み中です…</div>
-        )}
-        {loaded && tanks.map((w) => {
-          const count = (w.entries || []).length;
-          const empty = count === 0;
-          return (
-            <button
-              key={w.id}
-              onClick={() => handleExport(w)}
-              disabled={empty}
-              style={{ width: "100%", textAlign: "left", background: C.paper, border: `1px solid ${C.line}`, borderRadius: 14, padding: "14px 16px", cursor: empty ? "default" : "pointer", opacity: empty ? 0.5 : 1, display: "flex", alignItems: "center", gap: 12 }}
-            >
-              <div style={{ flex: 1 }}>
-                <WasteCodeTag waste={w} />
-                <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 6 }}>
-                  {empty
-                    ? "投入記録なし"
-                    : `${count}件の記録・合計 ${mlToL(summarizeEntries(w.entries).totalVolumeMl)} L`}
-                  {w.disposed ? `・処分済み（${w.disposedAt || "日付不明"}）` : ""}
-                </div>
-              </div>
-              {!empty && <Download size={18} color={C.tealDeep} />}
-            </button>
-          );
-        })}
       </div>
     </div>
   );
@@ -7409,7 +7281,6 @@ function ChemStockApp() {
   const [chemicals, setChemicals] = useState([]);
   const [wasteMeta, setWasteMeta] = useState([]);
   const [wasteEntriesRaw, setWasteEntriesRaw] = useState([]);
-  const [wasteEntriesLoaded, setWasteEntriesLoaded] = useState(false);
   const [locationsMeta, setLocationsMeta] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadingStep, setLoadingStep] = useState("初期化中…");
@@ -7740,11 +7611,11 @@ const toggleTheme = () => {
 
   const current = stack[stack.length - 1];
 
-    // wasteEntries（投入記録）は、廃液関連の画面を実際に開くまで購読を開始しない。
+  // wasteEntries（投入記録）は、廃液関連の画面を実際に開くまで購読を開始しない。
   // 薬品側の画面（検索・詳細・編集・追加）はどれもこのデータを使わないため、
   // ここで初めて読み込んでも薬品側の表示には影響しない。
   useEffect(() => {
-    const WASTE_ENTRIES_NEEDED_VIEWS = new Set(["waste", "wasteArchive", "wasteSubstance", "wasteEntry", "wasteEntryAdd", "addWaste", "wasteExport"]);
+    const WASTE_ENTRIES_NEEDED_VIEWS = new Set(["waste", "wasteArchive", "wasteSubstance", "wasteEntry", "wasteEntryAdd", "addWaste"]);
     const needed = homeTab === "waste" || WASTE_ENTRIES_NEEDED_VIEWS.has(current.view);
     if (!needed || wasteEntriesSubRef.current.started) return;
     wasteEntriesSubRef.current.started = true;
@@ -7754,7 +7625,6 @@ const toggleTheme = () => {
     const onNext = (snap) => {
       const records = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       setWasteEntriesRaw(records);
-      setWasteEntriesLoaded(true);
       if (!firstLoadDone) {
         firstLoadDone = true;
         if (!syncCheck.unchanged.has("wasteEntries")) caesarPersistCollectionCache("wasteEntries", records, syncCheck.versions);
@@ -8728,19 +8598,14 @@ const handleDeleteWasteCategories = (wastes) => {
           <RestoreBackupPreviewPage backupId={current.backupId} onBack={pop} onRestore={handleRunRestore} />
         )}
 
-                {current.view === "adminMenu" && (
+        {current.view === "adminMenu" && (
           <AdminMenuPage
             onBack={pop}
             onExport={() => { handleExportExcel(); pop(); }}
-            onOpenWasteExport={() => push({ view: "wasteExport" })}
             onOpenRestore={() => push({ view: "restoreList" })}
             onOpenDelete={() => push({ view: "deleteUsageEntries" })}
             onOpenDeleteLocation={() => push({ view: "deleteLocation" })}
           />
-        )}
-
-        {current.view === "wasteExport" && (
-          <WasteExportPage wasteCategories={wasteCategories} loaded={wasteEntriesLoaded} onBack={pop} />
         )}
 
         {current.view === "bulkAddChemicals" && (
