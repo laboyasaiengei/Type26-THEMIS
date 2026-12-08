@@ -24,6 +24,7 @@
 <script defer crossorigin="anonymous" src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
 <script defer crossorigin="anonymous" src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
 <script defer crossorigin="anonymous" src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script defer crossorigin="anonymous" src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 
 <!-- Firebase (compat SDK: グローバルな firebase 名前空間を使うので、モジュール未対応の
      Babel-in-browser構成でもそのまま呼び出せる) -->
@@ -132,7 +133,7 @@ html[data-theme="dark"], html[data-theme="dark"] body { background: #12181A; }
 <script>
 /* SENTINEL Central Diagnostic v0.2 — production automatic reporting; no user-entered data */
 (function(){
-const CAESAR_APP_VERSION='2.1.2';
+const CAESAR_APP_VERSION='2.2';
 const APP='caesar-prod', VER=CAESAR_APP_VERSION, CFG={apiKey:"AIzaSyCZOI7sTRGn2xw6VWPkXblb8KW4TM_BcwU",authDomain:"dev-caesar.firebaseapp.com",projectId:"dev-caesar",storageBucket:"dev-caesar.firebasestorage.app",messagingSenderId:"339298618142",appId:"1:339298618142:web:69e5af56d4fb66840f170f"}, SITE="6LffvagtAAAAAMYORF3VlYDdUBemsfqunrxkArCo";
 const QK="sentinelDiagQueue.v0.2."+APP,RK="sentinelDiagRate.v0.2."+APP,origFetch=window.fetch.bind(window),recent=new Map();let app,auth,check,busy=false;
 const clean=(v,n)=>String(v==null?"":v).replace(/[\r\n\t]+/g," ").slice(0,n);
@@ -6596,9 +6597,10 @@ function RestoreBackupPreviewPage({ backupId, onBack, onRestore }) {
 /*  管理者メニュー（Excel出力・復元・使用記録の消去をまとめる）                */
 /* ------------------------------------------------------------------ */
 
-function AdminMenuPage({ onBack, onExport, onOpenRestore, onOpenDelete, onOpenDeleteLocation }) {
+function AdminMenuPage({ onBack, onExport, onOpenWasteForm, onOpenRestore, onOpenDelete, onOpenDeleteLocation }) {
   const items = [
     { icon: Download, label: "薬品一覧をExcelで書き出す", onClick: onExport },
+    { icon: Download, label: "廃液処理申請書（Excel）を作成する", onClick: onOpenWasteForm },
     { icon: RotateCcw, label: "バックアップから復元する", onClick: onOpenRestore },
     { icon: Trash2, label: "使用記録を消去する", onClick: onOpenDelete },
     { icon: Trash2, label: "保管場所を管理する（一括追加・編集・削除）", onClick: onOpenDeleteLocation },
@@ -6618,6 +6620,312 @@ function AdminMenuPage({ onBack, onExport, onOpenRestore, onOpenDelete, onOpenDe
             <Chevron />
           </button>
         ))}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  廃液処理申請書（申込書）の自動作成                                       */
+/*  ・ひな形xlsx（申込書シートあり）のセル値だけを差し替えて出力する            */
+/*  ・書式・結合セル・プルダウン・合計の式はひな形のまま残る                    */
+/* ------------------------------------------------------------------ */
+
+const WASTE_FORM_LAB_NAME = "野菜園芸学研究室";
+const WASTE_FORM_DEFAULT_PLACE = "農学総合棟";
+const WASTE_FORM_TPL_KEY = "caesarWasteFormTemplate.v1";
+const WASTE_FORM_MAX_ROWS = 12; // 申込書の成分欄は12行（12〜23行目）
+
+// 申請書ひな形の Param シートと同じ文字列（プルダウンの選択肢と完全一致させる必要がある）
+const WASTE_FORM_PLACES = ["農学総合棟", "理学部Ａ棟", "理学部B棟危険物倉庫", "理学部C棟危険物倉庫", "教育学部Ｃ棟", "附属静岡小学校", "附属静岡中学校", "附属島田中学校", "藤枝フィールド"];
+const WASTE_FORM_CATEGORIES = {
+  "無機系": ["A-1_シアン系廃液", "A-2_水銀系廃液", "A-3_ フッ素系・リン酸系廃液", "A-4有_金属系廃液（有害）", "A-4無_金属系廃液（無害）", "A-5強_酸系廃液（pH 2以下）", "A-5弱_酸系廃液（pH 2超）", "A-6強_アルカリ系廃液（pH 12.5以上）", "A-6弱_アルカリ系廃液（pH 12.5未満)", "A-7_クロム系廃液", "A-8_ヒ素系廃液", "A-9_銀廃液", "X-N_不明"],
+  "有機系": ["B-1_含窒素有機廃液", "B-2有_含ハロゲン有機溶媒類（有害）", "B-2無_含ハロゲン有機溶媒類（無害）", "B-3_含硫黄有機溶媒類", "B-4_廃油類", "B-5_炭化水素系溶媒類", "B-5ホ_炭化水素系溶媒類(ホルムアルデヒド)", "B-6_有害性溶媒類", "X-N_不明"],
+  "写真系": ["C-1_現像廃液", "C-2_定着廃液", "X-N_不明"],
+};
+
+function wasteFormCategory(code) {
+  for (const [type, list] of Object.entries(WASTE_FORM_CATEGORIES)) {
+    const label = list.find((s) => s.startsWith(code + "_"));
+    if (label) return { type, label };
+  }
+  return null;
+}
+
+// 水は目で見た実量を申請書に手書きで足すので、アプリでは書かない。その1行ぶんを空けておく
+const WASTE_FORM_AUTO_ROWS = WASTE_FORM_MAX_ROWS - 1;
+
+// 成分欄の行データ（物質名・量[L]・濃度[g/L]）
+function wasteFormRows(waste) {
+  const toL = (ml) => Math.round((ml / 1000) * 10000) / 10000;
+  const sig = (x) => Number(Number(x).toPrecision(4));
+  return groupBySubstance(waste.entries || []).map((g) => {
+    const volMl = g.summary.totalVolumeMl;
+    const massG = g.entries.reduce((s, e) => s + e.concentrationGL * (e.volumeMl / 1000), 0);
+    return { name: g.substanceName, vol: toL(volMl), conc: volMl > 0 ? sig(massG / (volMl / 1000)) : 0 };
+  });
+}
+
+async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, containerNo }) {
+  if (typeof JSZip === "undefined") throw new Error("JSZipを読み込めていません。ページを再読み込みしてください。");
+  const cat = wasteFormCategory(waste.code);
+  if (!cat) throw new Error(`区分「${waste.code}」が申請書の区分表に見つかりません。`);
+  const rows = wasteFormRows(waste);
+  if (rows.length > WASTE_FORM_AUTO_ROWS) {
+    throw new Error(`成分が${rows.length}行あります。水を手で足す1行を残すため、${WASTE_FORM_AUTO_ROWS}行までしか書き出せません。`);
+  }
+
+  const parse = (s) => new DOMParser().parseFromString(s, "application/xml");
+  const ser = (d) => {
+    const s = new XMLSerializer().serializeToString(d);
+    return s.startsWith("<?xml") ? s : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + s;
+  };
+  const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+  const zip = await JSZip.loadAsync(templateB64, { base64: true });
+  const wbPath = "xl/workbook.xml";
+  const wbDoc = parse(await zip.file(wbPath).async("string"));
+  const relDoc = parse(await zip.file("xl/_rels/workbook.xml.rels").async("string"));
+  const sheetEl = Array.from(wbDoc.getElementsByTagName("sheet")).find((s) => s.getAttribute("name") === "申込書");
+  if (!sheetEl) throw new Error("ひな形に「申込書」シートが見つかりません。");
+  const rid = sheetEl.getAttribute("r:id");
+  const rel = Array.from(relDoc.getElementsByTagName("Relationship")).find((r) => r.getAttribute("Id") === rid);
+  const sheetPath = "xl/" + rel.getAttribute("Target").replace(/^\/?(xl\/)?/, "");
+  const doc = parse(await zip.file(sheetPath).async("string"));
+  const sheetData = doc.getElementsByTagNameNS(NS, "sheetData")[0];
+
+  const findCell = (ref) => {
+    const rowNo = ref.replace(/[A-Z]+/, "");
+    const row = Array.from(sheetData.children).find((r) => r.getAttribute("r") === rowNo);
+    return row ? Array.from(row.children).find((c) => c.getAttribute("r") === ref) || null : null;
+  };
+  const setCell = (ref, value) => {
+    const c = findCell(ref);
+    if (!c) throw new Error(`ひな形のセル ${ref} が見つかりません（別の形式のひな形かもしれません）。`);
+    while (c.firstChild) c.removeChild(c.firstChild);
+    c.removeAttribute("t");
+    if (value === null || value === undefined || value === "") return; // 書式（s属性）は残る
+    if (typeof value === "number") {
+      const v = doc.createElementNS(NS, "v");
+      v.textContent = String(value);
+      c.appendChild(v);
+    } else {
+      c.setAttribute("t", "inlineStr");
+      const is = doc.createElementNS(NS, "is");
+      const t = doc.createElementNS(NS, "t");
+      t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+      t.textContent = String(value);
+      is.appendChild(t);
+      c.appendChild(is);
+    }
+  };
+
+  // 申請日（Excelの日付シリアル値）
+  const [yy, mm, dd] = applyDate.split("-").map(Number);
+  const serial = Math.round((Date.UTC(yy, mm - 1, dd) - Date.UTC(1899, 11, 30)) / 86400000);
+  setCell("D4", serial);
+  setCell("F5", cat.type);
+  setCell("G5", cat.label);
+  setCell("F6", place);
+  setCell("F8", WASTE_FORM_LAB_NAME);
+  setCell("K8", containerNo || null);
+  setCell("K9", typeof ph === "number" && isFinite(ph) ? ph : null);
+
+  // 成分欄（12〜23行目）をいったん空にしてから書く。摘要(M列)は空欄。水の行は書かない
+  for (let r = 12; r < 12 + WASTE_FORM_MAX_ROWS; r++) {
+    ["B", "H", "K", "M"].forEach((col) => setCell(`${col}${r}`, null));
+  }
+  rows.forEach((row, i) => {
+    const r = 12 + i;
+    setCell(`B${r}`, row.name);
+    setCell(`H${r}`, row.vol);
+    setCell(`K${r}`, row.conc);
+  });
+
+  // 合計セルの古い計算結果を捨て、開いたときに再計算させる
+  const sumCell = findCell("H24");
+  const cached = sumCell && Array.from(sumCell.children).find((x) => x.localName === "v");
+  if (cached) sumCell.removeChild(cached);
+  const calcPr = wbDoc.getElementsByTagName("calcPr")[0];
+  if (calcPr) calcPr.setAttribute("fullCalcOnLoad", "1");
+
+  zip.file(sheetPath, ser(doc));
+  zip.file(wbPath, ser(wbDoc));
+  return zip.generateAsync({
+    type: "blob",
+    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    compression: "DEFLATE",
+  });
+}
+
+function wasteFormDownloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function WasteFormPage({ wasteCategories, loaded, onBack }) {
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+
+  const tanks = useMemo(
+    () => wasteCategories.filter((w) => !w.disposed && (w.entries || []).length > 0).sort(compareWasteCode),
+    [wasteCategories]
+  );
+  const [tankId, setTankId] = useState("");
+  const [applyDate, setApplyDate] = useState(today());
+  const [place, setPlace] = useState(WASTE_FORM_DEFAULT_PLACE);
+  const [ph, setPh] = useState("");
+  const [containerNo, setContainerNo] = useState("");
+  const [tpl, setTpl] = useState(() => { try { return localStorage.getItem(WASTE_FORM_TPL_KEY) || ""; } catch (_) { return ""; } });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const tank = tanks.find((w) => w.id === tankId) || tanks[0] || null;
+  const isInorganic = tank ? tank.code.startsWith("A") : false;
+  const rows = tank ? wasteFormRows(tank) : [];
+  const rowsSum = Math.round(rows.reduce((s, r) => s + r.vol, 0) * 10000) / 10000;
+  const tooMany = rows.length > WASTE_FORM_AUTO_ROWS;
+
+  const inputStyle = {
+    width: "100%", border: `1.5px solid ${C.line}`, borderRadius: 10, padding: "10px 13px",
+    fontSize: 14.5, color: C.ink, fontFamily: "'Inter', sans-serif", boxSizing: "border-box", background: "#fff",
+  };
+  const field = (label, node, hint) => (
+    <div>
+      <div style={{ fontSize: 12.5, fontWeight: 700, color: C.ink, marginBottom: 5 }}>{label}</div>
+      {node}
+      {hint && <div style={{ fontSize: 11.5, color: C.inkSoft, marginTop: 4, lineHeight: 1.5 }}>{hint}</div>}
+    </div>
+  );
+
+  const handlePickTemplate = (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const fr = new FileReader();
+    fr.onload = async () => {
+      try {
+        const b64 = String(fr.result).split(",")[1];
+        const zip = await JSZip.loadAsync(b64, { base64: true });
+        const wbXml = await zip.file("xl/workbook.xml").async("string");
+        if (!wbXml.includes("申込書")) throw new Error("「申込書」シートが入ったxlsxを選んでください。");
+        try { localStorage.setItem(WASTE_FORM_TPL_KEY, b64); } catch (_) {}
+        setTpl(b64);
+        setError("");
+      } catch (err) {
+        setError(err.message || "ひな形の読み込みに失敗しました。");
+      }
+    };
+    fr.readAsDataURL(file);
+  };
+
+  const handleExport = async () => {
+    setError("");
+    if (!tank) return;
+    if (!applyDate) { setError("申請日を入力してください。"); return; }
+    const phNum = ph.trim() === "" ? null : parseFloat(ph);
+    if (phNum !== null && !isFinite(phNum)) { setError("pHは数字で入力してください。"); return; }
+    setBusy(true);
+    try {
+      const blob = await buildWasteFormXlsx({
+        templateB64: tpl, waste: tank, applyDate, place, ph: phNum, containerNo: containerNo.trim(),
+      });
+      const safeCode = String(tank.code).replace(/[\\/:*?"<>|]/g, "_");
+      wasteFormDownloadBlob(blob, `廃液処理申請書_${safeCode}_${applyDate.replace(/-/g, "")}.xlsx`);
+    } catch (e) {
+      console.error(e);
+      setError(e.message || String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const canExport = !!tank && !!tpl && !tooMany && !busy;
+
+  return (
+    <div>
+      <TopBar title="廃液処理申請書の作成" onBack={onBack} />
+      <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
+        {!loaded && <div style={{ fontSize: 13, color: C.inkSoft }}>投入記録を読み込み中です…</div>}
+        {loaded && tanks.length === 0 && (
+          <div style={{ fontSize: 13, color: C.inkSoft }}>投入記録のある（処分済みでない）タンクがありません。</div>
+        )}
+
+        {loaded && tanks.length > 0 && (
+          <>
+            <div style={{ background: C.paper, border: `1px solid ${C.line}`, borderRadius: 12, padding: "10px 12px", display: "flex", alignItems: "center", gap: 10 }}>
+              <div style={{ flex: 1, fontSize: 12.5, color: C.ink }}>
+                申請書のひな形：<b>{tpl ? "登録済み" : "未登録（最初に1回だけ選んでください）"}</b>
+              </div>
+              <label style={{ border: `1.5px solid ${C.line}`, background: "#fff", color: C.ink, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
+                {tpl ? "選び直す" : "ひな形を選ぶ"}
+                <input type="file" accept=".xlsx" onChange={handlePickTemplate} style={{ display: "none" }} />
+              </label>
+            </div>
+
+            {field("廃液タンク",
+              <select
+                value={tank ? tank.id : ""}
+                onChange={(e) => { setTankId(e.target.value); setPh(""); setContainerNo(""); }}
+                style={inputStyle}
+              >
+                {tanks.map((w) => (<option key={w.id} value={w.id}>{w.code}　{w.name}</option>))}
+              </select>
+            )}
+            {field("申請日", <input type="date" value={applyDate} onChange={(e) => setApplyDate(e.target.value)} style={inputStyle} />)}
+            {field("回収場所",
+              <select value={place} onChange={(e) => setPlace(e.target.value)} style={inputStyle}>
+                {WASTE_FORM_PLACES.map((p) => (<option key={p} value={p}>{p}</option>))}
+              </select>
+            )}
+            {field("pH", <input type="number" inputMode="decimal" step="any" value={ph} onChange={(e) => setPh(e.target.value)} placeholder="例：1.229" style={inputStyle} />,
+              isInorganic ? "無機系の廃液は申請書にpHの記入が必要です。" : "有機系・写真系は空欄でも構いません。")}
+            {field("容器番号（任意）", <input type="text" value={containerNo} onChange={(e) => setContainerNo(e.target.value)} style={inputStyle} />)}
+
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: C.ink, marginBottom: 6 }}>申請書に記入される成分</div>
+              <div style={{ background: C.paper, border: `1px solid ${C.line}`, borderRadius: 12, overflow: "hidden" }}>
+                {rows.map((r, i) => (
+                  <div key={r.name + i} style={{ display: "flex", gap: 8, padding: "8px 12px", fontSize: 12.5, color: C.ink, borderTop: i ? `1px solid ${C.line}` : "none" }}>
+                    <div style={{ flex: 1, wordBreak: "break-all" }}>{r.name}</div>
+                    <div style={{ width: 70, textAlign: "right" }}>{r.vol} L</div>
+                    <div style={{ width: 80, textAlign: "right" }}>{r.conc} g/L</div>
+                  </div>
+                ))}
+                <div style={{ display: "flex", padding: "8px 12px", fontSize: 12.5, fontWeight: 700, color: C.ink, borderTop: `1px solid ${C.line}` }}>
+                  <div style={{ flex: 1 }}>成分の合計（水を除く）</div>
+                  <div style={{ width: 70, textAlign: "right" }}>{rowsSum} L</div>
+                  <div style={{ width: 80 }} />
+                </div>
+              </div>
+              <div style={{ fontSize: 11.5, color: C.inkSoft, marginTop: 6, lineHeight: 1.5 }}>
+                水の行は書き出しません。Excelを開いてから、実際の量を手で足してください。
+              </div>
+              {tooMany && (
+                <div style={{ fontSize: 12, color: "#B3261E", marginTop: 6 }}>
+                  成分が{WASTE_FORM_AUTO_ROWS}行を超えているため、申請書には書き出せません。
+                </div>
+              )}
+            </div>
+
+            {error && <div style={{ fontSize: 12.5, color: "#B3261E", lineHeight: 1.6 }}>{error}</div>}
+
+            <button
+              onClick={handleExport}
+              disabled={!canExport}
+              style={{ width: "100%", border: "none", borderRadius: 12, padding: "14px 16px", fontSize: 15, fontWeight: 700, color: "#fff", background: canExport ? C.tealDeep : C.line, cursor: canExport ? "pointer" : "default", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+            >
+              <Download size={18} color="#fff" />
+              {busy ? "作成中…" : "申請書をダウンロード"}
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -7281,6 +7589,7 @@ function ChemStockApp() {
   const [chemicals, setChemicals] = useState([]);
   const [wasteMeta, setWasteMeta] = useState([]);
   const [wasteEntriesRaw, setWasteEntriesRaw] = useState([]);
+  const [wasteEntriesLoaded, setWasteEntriesLoaded] = useState(false);
   const [locationsMeta, setLocationsMeta] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadingStep, setLoadingStep] = useState("初期化中…");
@@ -7615,7 +7924,7 @@ const toggleTheme = () => {
   // 薬品側の画面（検索・詳細・編集・追加）はどれもこのデータを使わないため、
   // ここで初めて読み込んでも薬品側の表示には影響しない。
   useEffect(() => {
-    const WASTE_ENTRIES_NEEDED_VIEWS = new Set(["waste", "wasteArchive", "wasteSubstance", "wasteEntry", "wasteEntryAdd", "addWaste"]);
+    const WASTE_ENTRIES_NEEDED_VIEWS = new Set(["waste", "wasteArchive", "wasteSubstance", "wasteEntry", "wasteEntryAdd", "addWaste", "wasteForm"]);
     const needed = homeTab === "waste" || WASTE_ENTRIES_NEEDED_VIEWS.has(current.view);
     if (!needed || wasteEntriesSubRef.current.started) return;
     wasteEntriesSubRef.current.started = true;
@@ -7625,6 +7934,7 @@ const toggleTheme = () => {
     const onNext = (snap) => {
       const records = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       setWasteEntriesRaw(records);
+      setWasteEntriesLoaded(true);
       if (!firstLoadDone) {
         firstLoadDone = true;
         if (!syncCheck.unchanged.has("wasteEntries")) caesarPersistCollectionCache("wasteEntries", records, syncCheck.versions);
@@ -8602,10 +8912,15 @@ const handleDeleteWasteCategories = (wastes) => {
           <AdminMenuPage
             onBack={pop}
             onExport={() => { handleExportExcel(); pop(); }}
+            onOpenWasteForm={() => push({ view: "wasteForm" })}
             onOpenRestore={() => push({ view: "restoreList" })}
             onOpenDelete={() => push({ view: "deleteUsageEntries" })}
             onOpenDeleteLocation={() => push({ view: "deleteLocation" })}
           />
+        )}
+
+        {current.view === "wasteForm" && (
+          <WasteFormPage wasteCategories={wasteCategories} loaded={wasteEntriesLoaded} onBack={pop} />
         )}
 
         {current.view === "bulkAddChemicals" && (
