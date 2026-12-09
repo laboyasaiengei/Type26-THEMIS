@@ -1118,24 +1118,30 @@ async function caesarGetAppCheckToken(){
 /* ---- 管理者セッション（メモリのみ。localStorageには保存しない） ----
    ログインしたら「ログアウトするまで」有効。IDトークン(約1時間)はrefreshTokenで自動更新する。
    ページを再読み込み／アプリを閉じるとメモリが消えるため、その場合は再ログインが必要。 */
+const CAESAR_ADMIN_REFRESH_KEY = "caesarAdminRefreshToken.v1";
+function caesarAdminSaveRefresh(t){
+  try{ if(t) localStorage.setItem(CAESAR_ADMIN_REFRESH_KEY, t); else localStorage.removeItem(CAESAR_ADMIN_REFRESH_KEY); }catch(e){}
+}
 let caesarAdminIdToken = "";
-let caesarAdminRefreshToken = "";
+// アプリを閉じても管理者ログインを保つため、refreshTokenだけ端末に保存して起動時に復元する
+let caesarAdminRefreshToken = (() => { try{ return localStorage.getItem(CAESAR_ADMIN_REFRESH_KEY) || ""; }catch(e){ return ""; } })();
 let caesarAdminExpiresAt = 0;      // IDトークンの更新が必要になる時刻
 let caesarAdminRefreshing = null;
 
 function caesarAdminIsActive(){
-  return !!caesarAdminIdToken;
+  return !!caesarAdminIdToken || !!caesarAdminRefreshToken;
 }
 function caesarAdminLogout(){
   caesarAdminIdToken = "";
   caesarAdminRefreshToken = "";
   caesarAdminExpiresAt = 0;
   caesarAdminRefreshing = null;
+  caesarAdminSaveRefresh("");
 }
 // IDトークンが期限切れ間近なら、refreshTokenで更新する。更新が拒否された（無効化された）場合だけログアウト扱いにする。
 async function caesarAdminEnsureToken(){
-  if(!caesarAdminIdToken) return false;
-  if(Date.now() < caesarAdminExpiresAt) return true;
+  if(!caesarAdminIdToken && !caesarAdminRefreshToken) return false;
+  if(caesarAdminIdToken && Date.now() < caesarAdminExpiresAt) return true;
   if(!caesarAdminRefreshToken){ caesarAdminLogout(); return false; }
   if(!caesarAdminRefreshing){
     const rt = caesarAdminRefreshToken;
@@ -1152,6 +1158,7 @@ async function caesarAdminEnsureToken(){
         if(!data.id_token){ caesarAdminLogout(); return false; }
         caesarAdminIdToken = data.id_token;
         caesarAdminRefreshToken = data.refresh_token || rt;
+        caesarAdminSaveRefresh(caesarAdminRefreshToken);
         caesarAdminExpiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000 - 300000;
         return true;
       }catch(e){
@@ -1222,13 +1229,14 @@ async function caesarAdminLogin(email, password){
   caesarAdminAudit({ event: "login-ok", account: data.email || email, uid: data.localId });
   caesarAdminIdToken = data.idToken;
   caesarAdminRefreshToken = data.refreshToken || "";
+  caesarAdminSaveRefresh(caesarAdminRefreshToken);
   caesarAdminExpiresAt = Date.now() + (Number(data.expiresIn) || 3600) * 1000 - 300000;
   return true;
 }
 
 async function caesarRestHeaders(){
   let token;
-  if(caesarAdminIsActive() && (await caesarAdminEnsureToken()) && caesarAdminIsActive()){
+  if(caesarAdminIsActive() && (await caesarAdminEnsureToken()) && caesarAdminIdToken){
     token = caesarAdminIdToken;
   }else{
     if(!caesarRestIdToken || Date.now() >= caesarRestIdTokenExpiresAt) await caesarRestAuthRequest();
