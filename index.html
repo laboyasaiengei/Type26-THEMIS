@@ -133,7 +133,7 @@ html[data-theme="dark"], html[data-theme="dark"] body { background: #12181A; }
 <script>
 /* SENTINEL Central Diagnostic v0.2 — production automatic reporting; no user-entered data */
 (function(){
-const CAESAR_APP_VERSION='2.2';
+const CAESAR_APP_VERSION='2.2.1';
 const APP='caesar-prod', VER=CAESAR_APP_VERSION, CFG={apiKey:"AIzaSyCZOI7sTRGn2xw6VWPkXblb8KW4TM_BcwU",authDomain:"dev-caesar.firebaseapp.com",projectId:"dev-caesar",storageBucket:"dev-caesar.firebasestorage.app",messagingSenderId:"339298618142",appId:"1:339298618142:web:69e5af56d4fb66840f170f"}, SITE="6LffvagtAAAAAMYORF3VlYDdUBemsfqunrxkArCo";
 const QK="sentinelDiagQueue.v0.2."+APP,RK="sentinelDiagRate.v0.2."+APP,origFetch=window.fetch.bind(window),recent=new Map();let app,auth,check,busy=false;
 const clean=(v,n)=>String(v==null?"":v).replace(/[\r\n\t]+/g," ").slice(0,n);
@@ -1115,22 +1115,54 @@ async function caesarGetAppCheckToken(){
   return token;
 }
 
-/* ---- 管理者セッション（メモリのみ。localStorageには保存しない） ---- */
-const CAESAR_ADMIN_WINDOW_MS = 10 * 60 * 1000;
+/* ---- 管理者セッション（メモリのみ。localStorageには保存しない） ----
+   ログインしたら「ログアウトするまで」有効。IDトークン(約1時間)はrefreshTokenで自動更新する。
+   ページを再読み込み／アプリを閉じるとメモリが消えるため、その場合は再ログインが必要。 */
 let caesarAdminIdToken = "";
-let caesarAdminExpiresAt = 0;
+let caesarAdminRefreshToken = "";
+let caesarAdminExpiresAt = 0;      // IDトークンの更新が必要になる時刻
+let caesarAdminRefreshing = null;
 
 function caesarAdminIsActive(){
-  if(!caesarAdminIdToken) return false;
-  if(Date.now() >= caesarAdminExpiresAt){
-    caesarAdminLogout();
-    return false;
-  }
-  return true;
+  return !!caesarAdminIdToken;
 }
 function caesarAdminLogout(){
   caesarAdminIdToken = "";
+  caesarAdminRefreshToken = "";
   caesarAdminExpiresAt = 0;
+  caesarAdminRefreshing = null;
+}
+// IDトークンが期限切れ間近なら、refreshTokenで更新する。更新が拒否された（無効化された）場合だけログアウト扱いにする。
+async function caesarAdminEnsureToken(){
+  if(!caesarAdminIdToken) return false;
+  if(Date.now() < caesarAdminExpiresAt) return true;
+  if(!caesarAdminRefreshToken){ caesarAdminLogout(); return false; }
+  if(!caesarAdminRefreshing){
+    const rt = caesarAdminRefreshToken;
+    caesarAdminRefreshing = (async () => {
+      try{
+        const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(firebaseConfig.apiKey)}`, {
+          method:"POST",
+          headers:{"Content-Type":"application/x-www-form-urlencoded"},
+          body:"grant_type=refresh_token&refresh_token="+encodeURIComponent(rt),
+          cache:"no-store"
+        });
+        if(!res.ok){ caesarAdminLogout(); return false; }
+        const data = await res.json();
+        if(!data.id_token){ caesarAdminLogout(); return false; }
+        caesarAdminIdToken = data.id_token;
+        caesarAdminRefreshToken = data.refresh_token || rt;
+        caesarAdminExpiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000 - 300000;
+        return true;
+      }catch(e){
+        // 通信エラーなら管理者のまま残し、次のリクエストでもう一度更新を試す
+        return true;
+      }finally{
+        caesarAdminRefreshing = null;
+      }
+    })();
+  }
+  return caesarAdminRefreshing;
 }
 const CAESAR_LOGIN_FAIL_KEY = "caesarAdminLoginFail.v1";
 const CAESAR_LOGIN_FAIL_LIMIT = 3;
@@ -1188,15 +1220,15 @@ async function caesarAdminLogin(email, password){
   if(!data.idToken) throw new Error("ADMIN_LOGIN_FAILED");
   caesarAdminLoginClearFailures();
   caesarAdminAudit({ event: "login-ok", account: data.email || email, uid: data.localId });
-  const tokenLife = (Number(data.expiresIn) || 3600) * 1000 - 60000;
   caesarAdminIdToken = data.idToken;
-  caesarAdminExpiresAt = Date.now() + Math.min(CAESAR_ADMIN_WINDOW_MS, tokenLife);
+  caesarAdminRefreshToken = data.refreshToken || "";
+  caesarAdminExpiresAt = Date.now() + (Number(data.expiresIn) || 3600) * 1000 - 300000;
   return true;
 }
 
 async function caesarRestHeaders(){
   let token;
-  if(caesarAdminIsActive()){
+  if(caesarAdminIsActive() && (await caesarAdminEnsureToken()) && caesarAdminIsActive()){
     token = caesarAdminIdToken;
   }else{
     if(!caesarRestIdToken || Date.now() >= caesarRestIdTokenExpiresAt) await caesarRestAuthRequest();
@@ -3242,7 +3274,7 @@ function PasscodeModal({ title, message, onCancel, onSubmit }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // 管理者としてログイン中(10分以内)なら、入力を求めずそのまま進める
+  // 管理者としてログイン中（ログアウトするまで有効）なら、入力を求めずそのまま進める
   const alreadyAdmin = caesarAdminIsActive();
   useEffect(() => {
     if (alreadyAdmin) onSubmit();
@@ -3291,7 +3323,7 @@ function PasscodeModal({ title, message, onCancel, onSubmit }) {
           {String(message || "").replace(/パスコードを入力してください/g, "管理者ログインしてください")}
         </div>
         <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 10 }}>
-          管理者アカウントでログインしてください（10分間有効）
+          管理者アカウントでログインしてください（ログアウトするまで有効）
         </div>
 
         <input
@@ -4069,7 +4101,7 @@ function WasteTab({ wasteCategories, onOpenWaste, onOpenCalc, onOpenArchive, onA
     [wasteCategories]
   );
 
-  // 管理者ログイン中かどうか（ログイン直後・10分経過・ログアウトに追従する）
+  // 管理者ログイン中かどうか（ログイン直後・ログアウトに追従する）
   const [adminOn, setAdminOn] = useState(caesarAdminIsActive());
   useEffect(() => {
     const t = setInterval(() => setAdminOn(caesarAdminIsActive()), 1000);
@@ -4472,7 +4504,9 @@ function ChemicalDetail({ chemical, waste, onBack, onEdit, onOpenLocation, onOpe
   // 重量が残っている古いデータ（stockKnown）でも使用量の記録はできる。
   const isSimple = isSimpleStockChemical(chemical);
   const statusOnly = isStatusOnlyStock(chemical.stock);
-  const canRecordUsage = isSimple ? (stockKnown || statusOnly) : stockKnown;
+  // 場所2以外の「未開封」は、使用前の重量→使用後の重量の順に記録できる
+  const isUnopenedWeighable = !isSimple && !stockKnown && status === "full";
+  const canRecordUsage = isSimple ? (stockKnown || statusOnly) : (stockKnown || isUnopenedWeighable);
   const hasWaste = !!waste;
   const wasteDisposed = hasWaste && !!waste.disposed;
   // 「この薬品の廃液を記録する」は、処分済み（アーカイブ）のタンクには書き込ませない
@@ -4562,7 +4596,7 @@ function ChemicalDetail({ chemical, waste, onBack, onEdit, onOpenLocation, onOpe
               disabled={!canRecordUsage}
               style={{ flex: 1, border: "none", background: HEADER.bg, color: "#fff", fontSize: 14, fontWeight: 600, borderRadius: 10, padding: "12px", cursor: canRecordUsage ? "pointer" : "not-allowed", opacity: canRecordUsage ? 1 : 0.45, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
             >
-              <Package size={16} /> {canRecordUsage ? (isSimple ? "使用量を記録する" : "残量を記録する") : STATUS_META[status].sub}
+              <Package size={16} /> {isUnopenedWeighable ? "未開封（重量を記録して使う）" : canRecordUsage ? (isSimple ? "使用量を記録する" : "残量を記録する") : STATUS_META[status].sub}
             </button>
             <button
               onClick={() => onDelete(chemical)}
@@ -5893,18 +5927,26 @@ function RecordMassPage({ chemical, onBack, onSave }) {
   const [used, setUsed] = useState("");
   const usageMode = isSimpleStockChemical(chemical);
   const hasWeight = chemical.stock?.known !== false;
+  // 未開封（重量未登録のFULL）：まず「現在の重量（使用前）」を記録してから、「使用後の重量」を記録する
+  const unopened = !usageMode && chemical.stock?.known === false && chemical.stock?.status === "full";
+  const [before, setBefore] = useState("");
+  const parsedBefore = parseFloat(before);
   const statusLabel = chemical.stock?.status === "full" ? "未開封" : "使用中";
   const parsedUsed = parseFloat(used);
   const usedValid = !isNaN(parsedUsed) && parsedUsed > 0;
 
   const today = new Date().toLocaleDateString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit" });
 
-  const previousAmount = chemical.stock?.amount ?? 0;
+  const previousAmount = unopened ? parsedBefore : (chemical.stock?.amount ?? 0);
   const parsedMass = parseFloat(mass);
-  const usedAmount = !isNaN(parsedMass) ? +(previousAmount - parsedMass).toFixed(2) : null;
+  const usedAmount = (!isNaN(parsedMass) && !isNaN(previousAmount)) ? +(previousAmount - parsedMass).toFixed(2) : null;
+  // 未開封の記録では、使用後の重量が使用前より大きいのはおかしいので保存させない
+  const unopenedInvalid = unopened && (isNaN(parsedBefore) || parsedBefore < 0 || isNaN(parsedMass) || parsedMass < 0 || parsedMass > parsedBefore);
 
   const canSave = usageMode
     ? usedValid && !!personName.trim() && !!note.trim()
+    : unopened
+    ? !unopenedInvalid && !!personName.trim() && !!note.trim()
     : !isNaN(parsedMass) && !!personName.trim() && !!note.trim();
 
   const handleOpenConfirm = () => {
@@ -5926,7 +5968,13 @@ function RecordMassPage({ chemical, onBack, onSave }) {
     }
     const value = parseFloat(mass);
     if (isNaN(value) || !personName.trim() || !note.trim()) return;
-    onSave(chemical.id, value, note.trim(), personName.trim());
+    if (unopened) {
+      if (unopenedInvalid) return;
+      onSave(chemical.id, value, note.trim(), personName.trim(), { mode: "unopened", before: parsedBefore });
+      setBefore("");
+    } else {
+      onSave(chemical.id, value, note.trim(), personName.trim());
+    }
     setConfirming(false);
     setSaved(true);
     setTimeout(() => setSaved(false), 1600);
@@ -5950,9 +5998,9 @@ function RecordMassPage({ chemical, onBack, onSave }) {
             </div>
           </div>
           <div style={{ textAlign: "right" }}>
-            <div style={{ fontSize: 11, color: C.inkSoft }}>{usageMode && !hasWeight ? "現在の状態" : "現在庫"}</div>
+            <div style={{ fontSize: 11, color: C.inkSoft }}>{(usageMode && !hasWeight) || unopened ? "現在の状態" : "現在庫"}</div>
             <div style={{ fontFamily: "'Roboto Mono', monospace", fontWeight: 600, color: C.ink }}>
-              {usageMode && !hasWeight ? statusLabel : `${chemical.stock?.amount ?? 0} g`}
+              {unopened ? "未開封" : usageMode && !hasWeight ? statusLabel : `${chemical.stock?.amount ?? 0} g`}
             </div>
           </div>
         </div>
@@ -5990,6 +6038,25 @@ function RecordMassPage({ chemical, onBack, onSave }) {
           </React.Fragment>
         ) : (
           <React.Fragment>
+        {unopened && (
+          <React.Fragment>
+            <SectionLabel>現在の重量（使用前） <span style={{ color: C.danger }}>*</span></SectionLabel>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.paper, border: `1.5px solid ${C.line}`, borderRadius: 12, padding: "10px 14px", marginBottom: 6 }}>
+              <input
+                type="number"
+                inputMode="decimal"
+                value={before}
+                onChange={(e) => setBefore(e.target.value)}
+                placeholder="0.0"
+                style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 20, fontFamily: "'Roboto Mono', monospace", color: C.ink }}
+              />
+              <span style={{ fontSize: 14, color: C.inkSoft, fontWeight: 600 }}>g</span>
+            </div>
+            <div style={{ fontSize: 11.5, color: C.inkSoft, marginBottom: 18, lineHeight: 1.6 }}>
+              未開封の薬品です。使う前に、容器を含めた現在の重量を測って入力してください。続けて、使用後の重量を入力します。
+            </div>
+          </React.Fragment>
+        )}
         <SectionLabel>使用後の重量  <span style={{ color: C.danger }}>*</span></SectionLabel>
         <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.paper, border: `1.5px solid ${C.line}`, borderRadius: 12, padding: "10px 14px", marginBottom: 6 }}>
           <input
@@ -6003,8 +6070,13 @@ function RecordMassPage({ chemical, onBack, onSave }) {
           <span style={{ fontSize: 14, color: C.inkSoft, fontWeight: 600 }}>g</span>
         </div>
         <div style={{ fontSize: 11.5, color: C.inkSoft, marginBottom: 6 }}>
-          使用後、容器を含めた薬品の重量を測って入力してください。入力した値がそのまま新しい在庫量になります。
+          使用後、容器を含めた薬品の重量を測って入力してください。入力した値がそのまま新しい在庫量になります。{unopened && "保存すると「使用中」になり、開封日が未入力なら今日の日付が入ります。"}
         </div>
+        {unopened && !isNaN(parsedBefore) && !isNaN(parsedMass) && parsedMass > parsedBefore && (
+          <div style={{ fontSize: 12, color: C.danger, marginBottom: 12, lineHeight: 1.6 }}>
+            使用後の重量が使用前より大きくなっています。入力を確認してください。
+          </div>
+        )}
 
         {usedAmount !== null && (
           <div style={{
@@ -6064,6 +6136,7 @@ function RecordMassPage({ chemical, onBack, onSave }) {
                 <div><span style={{ color: C.inkSoft }}>使用量：</span>{used} g</div>
               ) : (
                 <React.Fragment>
+                  {unopened && <div><span style={{ color: C.inkSoft }}>現在の重量（使用前）：</span>{before} g</div>}
                   <div><span style={{ color: C.inkSoft }}>使用後の重量：</span>{mass} g</div>
                   {usedAmount !== null && (
                     <div>
@@ -6633,7 +6706,9 @@ function AdminMenuPage({ onBack, onExport, onOpenWasteForm, onOpenRestore, onOpe
 
 const WASTE_FORM_LAB_NAME = "野菜園芸学研究室";
 const WASTE_FORM_DEFAULT_PLACE = "農学総合棟";
-const WASTE_FORM_TPL_KEY = "caesarWasteFormTemplate.v1";
+const WASTE_FORM_TPL_KEY = "caesarWasteFormTemplate.v1";           // 旧：この端末だけに保存していたひな形（移行用に読むだけ）
+const WASTE_FORM_TPL_SEL_KEY = "caesarWasteFormTemplateSel.v1";     // 最後に選んだひな形のID（端末ごと）
+const WASTE_FORM_TPL_MAX_BYTES = 900 * 1024;                        // meta/wasteFormTemplates 1文書(上限1MB)に収める目安
 const WASTE_FORM_MAX_ROWS = 12; // 申込書の成分欄は12行（12〜23行目）
 
 // 申請書ひな形の Param シートと同じ文字列（プルダウンの選択肢と完全一致させる必要がある）
@@ -6687,7 +6762,7 @@ async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, co
   const wbDoc = parse(await zip.file(wbPath).async("string"));
   const relDoc = parse(await zip.file("xl/_rels/workbook.xml.rels").async("string"));
   const sheetEl = Array.from(wbDoc.getElementsByTagName("sheet")).find((s) => s.getAttribute("name") === "申込書");
-  if (!sheetEl) throw new Error("ひな形に「申込書」シートが見つかりません。");
+  if (!sheetEl) throw new Error("テンプレが見つかりません。");
   const rid = sheetEl.getAttribute("r:id");
   const rel = Array.from(relDoc.getElementsByTagName("Relationship")).find((r) => r.getAttribute("Id") === rid);
   const sheetPath = "xl/" + rel.getAttribute("Target").replace(/^\/?(xl\/)?/, "");
@@ -6701,7 +6776,7 @@ async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, co
   };
   const setCell = (ref, value) => {
     const c = findCell(ref);
-    if (!c) throw new Error(`ひな形のセル ${ref} が見つかりません（別の形式のひな形かもしれません）。`);
+    if (!c) throw new Error(`テンプレのセル ${ref} が見つかりません（別の形式のテンプレかもしれません）。`);
     while (c.firstChild) c.removeChild(c.firstChild);
     c.removeAttribute("t");
     if (value === null || value === undefined || value === "") return; // 書式（s属性）は残る
@@ -6782,9 +6857,56 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
   const [place, setPlace] = useState(WASTE_FORM_DEFAULT_PLACE);
   const [ph, setPh] = useState("");
   const [containerNo, setContainerNo] = useState("");
-  const [tpl, setTpl] = useState(() => { try { return localStorage.getItem(WASTE_FORM_TPL_KEY) || ""; } catch (_) { return ""; } });
+  // ひな形は Firestore の meta/wasteFormTemplates に複数登録して共有する（端末ごとに毎回選び直さなくてよい）
+  const [templates, setTemplates] = useState([]);
+  const [tplLoading, setTplLoading] = useState(true);
+  const [tplId, setTplId] = useState(() => { try { return localStorage.getItem(WASTE_FORM_TPL_SEL_KEY) || ""; } catch (_) { return ""; } });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  const saveTemplates = async (items) => {
+    if (JSON.stringify(items).length > WASTE_FORM_TPL_MAX_BYTES) {
+      throw new Error("テンプレのサイズが大きすぎて保存できません。不要なテンプレを削除してから追加してください。");
+    }
+    await withDbTimeout(db.collection("meta").doc("wasteFormTemplates").set({ items }), "wasteFormTemplates-set-timeout");
+  };
+
+  // ページを開いた時に1回だけ読み込む（1読み取り）。旧方式（この端末のlocalStorage）のひな形があれば、共有側へ移して引き継ぐ
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      let items = [];
+      try {
+        const snap = await withDbTimeout(db.collection("meta").doc("wasteFormTemplates").get(), "wasteFormTemplates-get-timeout");
+        items = snap.exists && Array.isArray(snap.data().items) ? snap.data().items : [];
+      } catch (e) {
+        console.warn("テンプレの読み込みに失敗:", e);
+        if (!cancelled) setError("登録済みのテンプレを読み込めませんでした：" + (e.message || e));
+      }
+      if (items.length === 0) {
+        let legacy = "";
+        try { legacy = localStorage.getItem(WASTE_FORM_TPL_KEY) || ""; } catch (_) {}
+        if (legacy) {
+          const migrated = [{ id: "t_" + Date.now(), name: "申請書テンプレ", b64: legacy, addedAt: Date.now() }];
+          try {
+            await saveTemplates(migrated);
+            try { localStorage.removeItem(WASTE_FORM_TPL_KEY); } catch (_) {}
+          } catch (e) {
+            console.warn("旧テンプレの移行に失敗（この画面では引き続き使えます）:", e);
+          }
+          items = migrated;
+        }
+      }
+      if (!cancelled) { setTemplates(items); setTplLoading(false); }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const selTpl = templates.find((t) => t.id === tplId) || templates[0] || null;
+  const tpl = selTpl ? selTpl.b64 : "";
+  useEffect(() => {
+    try { if (selTpl) localStorage.setItem(WASTE_FORM_TPL_SEL_KEY, selTpl.id); } catch (_) {}
+  }, [selTpl && selTpl.id]);
 
   const tank = tanks.find((w) => w.id === tankId) || tanks[0] || null;
   const isInorganic = tank ? tank.code.startsWith("A") : false;
@@ -6815,14 +6937,36 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
         const zip = await JSZip.loadAsync(b64, { base64: true });
         const wbXml = await zip.file("xl/workbook.xml").async("string");
         if (!wbXml.includes("申込書")) throw new Error("「申込書」シートが入ったxlsxを選んでください。");
-        try { localStorage.setItem(WASTE_FORM_TPL_KEY, b64); } catch (_) {}
-        setTpl(b64);
+        const item = {
+          id: "t_" + Date.now(),
+          name: (file.name || "申請書テンプレ").replace(/\.xlsx$/i, "") || "申請書テンプレ",
+          b64,
+          addedAt: Date.now(),
+        };
+        const next = [...templates, item];
+        await saveTemplates(next);
+        setTemplates(next);
+        setTplId(item.id);
         setError("");
       } catch (err) {
-        setError(err.message || "ひな形の読み込みに失敗しました。");
+        setError(err.message || "テンプレの読み込みに失敗しました。");
       }
     };
     fr.readAsDataURL(file);
+  };
+
+  const handleDeleteTemplate = async () => {
+    if (!selTpl) return;
+    if (!(await caesarConfirm(`テンプレ「${selTpl.name}」を削除しますか？（すべての端末から消えます）`, "削除する"))) return;
+    try {
+      const next = templates.filter((t) => t.id !== selTpl.id);
+      await saveTemplates(next);
+      setTemplates(next);
+      setTplId("");
+      setError("");
+    } catch (e) {
+      setError(e.message || String(e));
+    }
   };
 
   const handleExport = async () => {
@@ -6859,14 +7003,31 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
 
         {loaded && tanks.length > 0 && (
           <>
-            <div style={{ background: C.paper, border: `1px solid ${C.line}`, borderRadius: 12, padding: "10px 12px", display: "flex", alignItems: "center", gap: 10 }}>
-              <div style={{ flex: 1, fontSize: 12.5, color: C.ink }}>
-                申請書のひな形：<b>{tpl ? "登録済み" : "未登録（最初に1回だけ選んでください）"}</b>
-              </div>
-              <label style={{ border: `1.5px solid ${C.line}`, background: C.paper, color: C.ink, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
-                {tpl ? "選び直す" : "ひな形を選ぶ"}
-                <input type="file" accept=".xlsx" onChange={handlePickTemplate} style={{ display: "none" }} />
-              </label>
+            <div style={{ background: C.paper, border: `1px solid ${C.line}`, borderRadius: 12, padding: "10px 12px" }}>
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: C.ink, marginBottom: 6 }}>申請書のテンプレ</div>
+              {tplLoading ? (
+                <div style={{ fontSize: 12.5, color: C.inkSoft }}>登録済みのテンプレを読み込み中です…</div>
+              ) : selTpl ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <select value={selTpl.id} onChange={(e) => setTplId(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0 }}>
+                    {templates.map((t) => (<option key={t.id} value={t.id}>{t.name}</option>))}
+                  </select>
+                  <button
+                    onClick={handleDeleteTemplate}
+                    style={{ border: `1.5px solid ${C.line}`, background: C.paper, color: C.danger, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "8px 10px", cursor: "pointer", flexShrink: 0 }}
+                  >
+                    削除
+                  </button>
+                </div>
+              ) : (
+                <div style={{ fontSize: 12.5, color: C.inkSoft, lineHeight: 1.6 }}>未登録です。一度追加すれば、以後は選ぶだけで使えます（全端末で共有されます）。</div>
+              )}
+              {!tplLoading && (
+                <label style={{ display: "inline-block", marginTop: 8, border: `1.5px solid ${C.line}`, background: C.paper, color: C.ink, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>
+                  ＋ テンプレを追加
+                  <input type="file" accept=".xlsx" onChange={handlePickTemplate} style={{ display: "none" }} />
+                </label>
+              )}
             </div>
 
             {field("廃液タンク",
@@ -8010,11 +8171,20 @@ const toggleTheme = () => {
       } catch (e) { toastFail("使用量の保存", e); }
       return;
     }
-    const previousAmount = chem.stock?.amount ?? 0;
+    // 未開封：「使用前の重量」と「使用後の重量」を受け取り、重量を登録して「使用中」にする
+    const unopenedBefore = opts && opts.mode === "unopened" ? +Number(opts.before).toFixed(2) : null;
+    const previousAmount = unopenedBefore !== null ? unopenedBefore : (chem.stock?.amount ?? 0);
     const newAmount = Math.max(0, +remaining.toFixed(2));
     const usedAmount = +(previousAmount - newAmount).toFixed(2);
     try{
-      await withDbTimeout(db.collection("chemicals").doc(chemId).update({ "stock.amount": newAmount }), "saveMass-update-timeout");
+      if (unopenedBefore !== null) {
+        if (!(unopenedBefore >= 0) || newAmount > unopenedBefore) return;
+        const patch = { stock: { amount: newAmount, capacity: 0, unit: "g", known: true } };
+        if (!chem.openDate) patch.openDate = todayDateStr();
+        await withDbTimeout(db.collection("chemicals").doc(chemId).update(patch), "saveMass-unopened-update-timeout");
+      } else {
+        await withDbTimeout(db.collection("chemicals").doc(chemId).update({ "stock.amount": newAmount }), "saveMass-update-timeout");
+      }
       // 残量が減っていた場合だけ「使用記録」として1件残す。増えた場合（在庫の訂正）は使用扱いにしない。
       if (usedAmount > 0 && personName) {
         try {
