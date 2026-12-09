@@ -133,7 +133,7 @@ html[data-theme="dark"], html[data-theme="dark"] body { background: #12181A; }
 <script>
 /* SENTINEL Central Diagnostic v0.2 — production automatic reporting; no user-entered data */
 (function(){
-const CAESAR_APP_VERSION='2.2.1';
+const CAESAR_APP_VERSION='2.2.2';
 const APP='caesar-prod', VER=CAESAR_APP_VERSION, CFG={apiKey:"AIzaSyCZOI7sTRGn2xw6VWPkXblb8KW4TM_BcwU",authDomain:"dev-caesar.firebaseapp.com",projectId:"dev-caesar",storageBucket:"dev-caesar.firebasestorage.app",messagingSenderId:"339298618142",appId:"1:339298618142:web:69e5af56d4fb66840f170f"}, SITE="6LffvagtAAAAAMYORF3VlYDdUBemsfqunrxkArCo";
 const QK="sentinelDiagQueue.v0.2."+APP,RK="sentinelDiagRate.v0.2."+APP,origFetch=window.fetch.bind(window),recent=new Map();let app,auth,check,busy=false;
 const clean=(v,n)=>String(v==null?"":v).replace(/[\r\n\t]+/g," ").slice(0,n);
@@ -6735,7 +6735,7 @@ function wasteFormCategory(code) {
   return null;
 }
 
-// 水は目で見た実量を申請書に手書きで足すので、アプリでは書かない。その1行ぶんを空けておく
+// 水の行（タンク内容量の目視値との差から自動計算して書く）のために1行ぶんを空けておく
 const WASTE_FORM_AUTO_ROWS = WASTE_FORM_MAX_ROWS - 1;
 
 // 成分欄の行データ（物質名・量[L]・濃度[g/L]）
@@ -6749,7 +6749,7 @@ function wasteFormRows(waste) {
   });
 }
 
-async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, containerNo }) {
+async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, containerNo, waterL }) {
   if (typeof JSZip === "undefined") throw new Error("JSZipを読み込めていません。ページを再読み込みしてください。");
   const cat = wasteFormCategory(waste.code);
   if (!cat) throw new Error(`区分「${waste.code}」が申請書の区分表に見つかりません。`);
@@ -6824,6 +6824,12 @@ async function buildWasteFormXlsx({ templateB64, waste, applyDate, place, ph, co
     setCell(`H${r}`, row.vol);
     setCell(`K${r}`, row.conc);
   });
+  // 水の行：目視のタンク内容量と成分合計の差（小数第1位まで）。差がなければ書かない
+  if (typeof waterL === "number" && isFinite(waterL) && waterL > 0) {
+    const r = 12 + rows.length;
+    setCell(`B${r}`, "水");
+    setCell(`H${r}`, waterL);
+  }
 
   // 合計セルの古い計算結果を捨て、開いたときに再計算させる
   const sumCell = findCell("H24");
@@ -6865,6 +6871,7 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
   const [place, setPlace] = useState(WASTE_FORM_DEFAULT_PLACE);
   const [ph, setPh] = useState("");
   const [containerNo, setContainerNo] = useState("");
+  const [tankVolume, setTankVolume] = useState(""); // タンク内容量（目視）[L]
   // ひな形は Firestore の meta/wasteFormTemplates に複数登録して共有する（端末ごとに毎回選び直さなくてよい）
   const [templates, setTemplates] = useState([]);
   const [tplLoading, setTplLoading] = useState(true);
@@ -6921,6 +6928,12 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
   const rows = tank ? wasteFormRows(tank) : [];
   const rowsSum = Math.round(rows.reduce((s, r) => s + r.vol, 0) * 10000) / 10000;
   const tooMany = rows.length > WASTE_FORM_AUTO_ROWS;
+  // 水の量 = 目視のタンク内容量 − 成分の合計（小数第1位まで）。差がない／マイナスなら書かない
+  const visualL = tankVolume.trim() === "" ? null : parseFloat(tankVolume);
+  const visualValid = visualL !== null && isFinite(visualL) && visualL >= 0;
+  const waterRaw = visualValid ? Math.round((visualL - rowsSum) * 10) / 10 : 0;
+  const waterL = waterRaw > 0 ? waterRaw : 0;
+  const waterNegative = visualValid && visualL < rowsSum && Math.round((rowsSum - visualL) * 10) / 10 > 0;
 
   const inputStyle = {
     width: "100%", border: `1.5px solid ${C.line}`, borderRadius: 10, padding: "10px 13px",
@@ -6997,10 +7010,11 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
     if (!applyDate) { setError("申請日を入力してください。"); return; }
     const phNum = ph.trim() === "" ? null : parseFloat(ph);
     if (phNum !== null && !isFinite(phNum)) { setError("pHは数字で入力してください。"); return; }
+    if (tankVolume.trim() !== "" && !visualValid) { setError("タンク内容量は0以上の数字で入力してください。"); return; }
     setBusy(true);
     try {
       const blob = await buildWasteFormXlsx({
-        templateB64: tpl, waste: tank, applyDate, place, ph: phNum, containerNo: containerNo.trim(),
+        templateB64: tpl, waste: tank, applyDate, place, ph: phNum, containerNo: containerNo.trim(), waterL,
       });
       const safeCode = String(tank.code).replace(/[\\/:*?"<>|]/g, "_");
       wasteFormDownloadBlob(blob, `廃液処理申請書_${safeCode}_${applyDate.replace(/-/g, "")}.xlsx`);
@@ -7061,7 +7075,7 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
             {field("廃液タンク",
               <select
                 value={tank ? tank.id : ""}
-                onChange={(e) => { setTankId(e.target.value); setPh(""); setContainerNo(""); }}
+                onChange={(e) => { setTankId(e.target.value); setPh(""); setContainerNo(""); setTankVolume(""); }}
                 style={inputStyle}
               >
                 {tanks.map((w) => (<option key={w.id} value={w.id}>{w.code}　{w.name}</option>))}
@@ -7076,6 +7090,11 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
             {field("pH", <input type="number" inputMode="decimal" step="any" value={ph} onChange={(e) => setPh(e.target.value)} placeholder="例：1.229" style={inputStyle} />,
               isInorganic ? "無機系の廃液は申請書にpHの記入が必要です。" : "有機系・写真系は空欄でも構いません。")}
             {field("容器番号（任意）", <input type="text" value={containerNo} onChange={(e) => setContainerNo(e.target.value)} style={inputStyle} />)}
+            {field("タンク内容量（目視）[L]（任意）",
+              <input type="number" inputMode="decimal" step="any" value={tankVolume} onChange={(e) => setTankVolume(e.target.value)} placeholder="例：18" style={inputStyle} />,
+              waterNegative
+                ? `目視の内容量が成分の合計（${rowsSum} L）より少ないため、水の行は書き出しません。`
+                : "入力すると、成分の合計との差を水として申請書に自動で書き込みます（小数第1位まで）。空欄なら水の行は書きません。")}
 
             <div>
               <div style={{ fontSize: 12.5, fontWeight: 700, color: C.ink, marginBottom: 6 }}>申請書に記入される成分</div>
@@ -7092,9 +7111,18 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
                   <div style={{ width: 70, textAlign: "right" }}>{rowsSum} L</div>
                   <div style={{ width: 80 }} />
                 </div>
+                {waterL > 0 && (
+                  <div style={{ display: "flex", gap: 8, padding: "8px 12px", fontSize: 12.5, color: C.ink, borderTop: `1px solid ${C.line}` }}>
+                    <div style={{ flex: 1 }}>水（目視 {visualL} L − 成分合計）</div>
+                    <div style={{ width: 70, textAlign: "right" }}>{waterL} L</div>
+                    <div style={{ width: 80 }} />
+                  </div>
+                )}
               </div>
               <div style={{ fontSize: 11.5, color: C.inkSoft, marginTop: 6, lineHeight: 1.5 }}>
-                水の行は書き出しません。Excelを開いてから、実際の量を手で足してください。
+                {waterL > 0
+                  ? "水の行は申請書の成分欄の最後に自動で書き込みます（濃度は空欄）。"
+                  : "タンク内容量（目視）を入力すると、水の行を自動で書き込みます。入力しない場合は、Excelを開いてから手で足してください。"}
               </div>
               {tooMany && (
                 <div style={{ fontSize: 12, color: "#B3261E", marginTop: 6 }}>
