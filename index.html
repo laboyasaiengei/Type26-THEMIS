@@ -6954,7 +6954,21 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
     };
     fr.readAsDataURL(file);
   };
-
+  const handleRenameTemplate = async () => {
+    if (!selTpl) return;
+    const input = window.prompt("ひな形の新しい名前", selTpl.name);
+    if (input === null) return;
+    const name = input.trim();
+    if (!name || name === selTpl.name) return;
+    try {
+      const next = templates.map((t) => (t.id === selTpl.id ? { ...t, name } : t));
+      await saveTemplates(next);
+      setTemplates(next);
+      setError("");
+    } catch (e) {
+      setError(e.message || String(e));
+    }
+  };
   const handleDeleteTemplate = async () => {
     if (!selTpl) return;
     if (!(await caesarConfirm(`テンプレ「${selTpl.name}」を削除しますか？（すべての端末から消えます）`, "削除する"))) return;
@@ -7012,6 +7026,12 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
                   <select value={selTpl.id} onChange={(e) => setTplId(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 0 }}>
                     {templates.map((t) => (<option key={t.id} value={t.id}>{t.name}</option>))}
                   </select>
+                  <button
+                    onClick={handleRenameTemplate}
+                    style={{ border: `1.5px solid ${C.line}`, background: C.paper, color: C.ink, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "8px 10px", cursor: "pointer", flexShrink: 0 }}
+                  >
+                    名前変更
+                  </button>
                   <button
                     onClick={handleDeleteTemplate}
                     style={{ border: `1.5px solid ${C.line}`, background: C.paper, color: C.danger, fontSize: 12, fontWeight: 700, borderRadius: 8, padding: "8px 10px", cursor: "pointer", flexShrink: 0 }}
