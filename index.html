@@ -6956,7 +6956,7 @@ function WasteFormPage({ wasteCategories, loaded, onBack }) {
   };
   const handleRenameTemplate = async () => {
     if (!selTpl) return;
-    const input = window.prompt("ひな形の新しい名前", selTpl.name);
+    const input = window.prompt("テンプレの新しい名前", selTpl.name);
     if (input === null) return;
     const name = input.trim();
     if (!name || name === selTpl.name) return;
